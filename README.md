@@ -2,6 +2,7 @@
 
 维护分支 `neko/main` 的 CI 在两组环境运行适配器测试和源码包隔离导入：生产组合固定为
 Ubuntu 24.04 / CPython 3.14.4 / SDK 2.23.0，Windows 最低测试组合为 Python 3.12 / SDK 2.20.0。
+维护修订沿用上游 manifest 版本（当前 `1.3.1`），以 `neko/main` 提交 SHA 及源码摘要区分；见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## Neko 1.3.1 集成候选记录（2026-11-10，当时未部署）
 

@@ -51,7 +51,13 @@ spec.loader.exec_module(module)
 from maibot_sdk import MaiBotPlugin
 plugin = module.create_plugin()
 assert isinstance(plugin, MaiBotPlugin)
-assert any(item['type'] == 'MESSAGE_GATEWAY' for item in plugin.get_components())
+components = plugin.get_components()
+assert any(item['type'] == 'MESSAGE_GATEWAY' for item in components)
+lookup, = (item for item in components if item['type'] == 'TOOL' and item['name'] == 'find_user_qq_id')
+assert (lookup['metadata'] | lookup)['platforms'] in ('qq', ['qq'])
+assert lookup['metadata']['description'] == '按消息 ID 查询发送者的 QQ 号。'
+msg_id, = lookup['metadata']['parameters']
+assert msg_id['name'] == 'msg_id' and msg_id['required']
 assert pathlib.Path(module.__file__).resolve().is_relative_to(root)
 assert json.loads((root/'_manifest.json').read_text(encoding='utf-8'))['id'] == 'maibot-team.snowluma-adapter'
 print('Isolated adapter package / real SDK / gateway discovery passed; no on_load or QQ')

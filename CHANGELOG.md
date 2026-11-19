@@ -1,5 +1,9 @@
 # Changelog
 
+## Neko maintenance revision — 2026-11-19
+
+- `find_user_qq_id` 的目录说明简化为「按消息 ID 查询发送者的 QQ 号。」参数仍为必填 `msg_id`，发送者身份仍取自该条消息详情。沿用上游版本 `1.3.1`，维护修订以 `neko/main` 提交 SHA 区分。
+
 ## Neko 1.3.1 integration candidate — 2026-11-10
 
 - Merge official v1.3.1 / 2583f411c33b1e58a5e7d837a95fa283072e5842 into deployed maintenance source dad01a7.
