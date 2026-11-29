@@ -8,6 +8,7 @@ import asyncio
 import json
 
 import pytest
+from maibot_sdk.context import PluginContext
 
 QQInboundCodec = import_module("plugins.MaiBot-SnowLuma-Adapter-main.codecs.inbound.message_codec").QQInboundCodec
 QQPluginSettings = import_module("plugins.MaiBot-SnowLuma-Adapter-main.config").QQPluginSettings
@@ -41,6 +42,157 @@ async def test_forward_placeholder_preserves_content_without_binding_identity():
     assert (anonymous["user_id"], anonymous["user_nickname"]) == (None, "小林")
     assert (known["user_id"], known["user_nickname"]) == ("123", "小周")
     assert anonymous["content"] == known["content"] == [{"type": "text", "data": "明天见"}]
+
+
+@pytest.fixture
+def forward_tool():
+    plugin = SnowLumaAdapterPlugin()
+    config = plugin.get_default_config()
+    config["client"]["connection_id"] = "configured-scope"
+    plugin.set_plugin_config(config)
+    runtime = SimpleNamespace(
+        runtime_state=SimpleNamespace(account_id="789", scope="live-scope"),
+        query_service=SimpleNamespace(get_login_info=AsyncMock(return_value={"user_id": 789, "nickname": "Bot"})),
+        action_service=Mock(),
+    )
+    plugin._require_runtime_bundle = Mock(return_value=runtime)
+    rpc = AsyncMock()
+    plugin._ctx = PluginContext(plugin_id="maibot-team.snowluma-adapter", rpc_call=rpc)
+    return plugin, runtime, rpc
+
+
+def forward_stream(**changes):
+    return {
+        "stream_id": "destination", "session_id": "destination", "platform": "qq",
+        "account_id": "789", "scope": "live-scope", "is_group_session": True,
+        "group_id": "123", "user_id": "111", **changes,
+    }
+
+
+def forward_source(content):
+    return {"success": True, "message": {
+        "message_id": "42", "session_id": "source",
+        "message_info": {"user_info": {"user_id": "111", "user_nickname": "小林"}},
+        "raw_message": content,
+    }}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("group_id,user_id,scope", [("123", "", "live-scope"), ("", "456", None)])
+async def test_forward_records_complete_nodes_in_destination(forward_tool, group_id, user_id, scope):
+    plugin, runtime, rpc = forward_tool
+    runtime.runtime_state.scope = scope
+    target = forward_stream(
+        group_id=group_id or None, user_id=user_id or "111", is_group_session=bool(group_id), scope=scope,
+    )
+    streams = [
+        {**target, "stream_id": "wrong-connection", "scope": plugin.config.client.connection_id},
+        {**target, "stream_id": "wrong-account", "account_id": "999"},
+        target,
+    ]
+    text = {"type": "text", "data": "明天见"}
+    missing_image = {"type": "image", "data": "", "hash": "hash-only"}
+    image = {"type": "image", "data": "原图", "binary_data_base64": "aW1hZ2U="}
+    content = [text, missing_image, image]
+    rpc.side_effect = [
+        forward_source(content),
+        forward_source(content),
+        {"success": True, "streams": streams},
+        {"success": True},
+    ]
+
+    result = await plugin.tool_forward_messages(
+        ["42"], group_id, user_id, stream_id="source", attach_pic=[{"msg_id": "42", "index": 1}],
+    )
+
+    assert result["success"]
+    assert result["forwarded_count"] == 2
+    source_query = {"capability": "message.get_by_id", "args": {
+        "message_id": "42", "stream_id": "source", "chat_id": "", "include_binary_data": True,
+    }}
+    assert [call.args[2] for call in rpc.await_args_list] == [
+        source_query,
+        source_query,
+        {"capability": "chat.get_all_streams", "args": {"platform": "qq"}},
+        {"capability": "send.forward", "args": {
+            "messages": [
+                {"message_id": "42", "user_id": "111", "user_nickname": "小林", "user_cardname": "", "content": content},
+                {"user_id": "789", "user_nickname": "Bot", "content": [image]},
+            ],
+            "stream_id": "destination", "storage_message": True, "sync_to_maisaka_history": True,
+            "return_details": False,
+        }},
+    ]
+    assert not runtime.action_service.mock_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scopes", [[], ["other-scope"], ["live-scope", "live-scope"]])
+async def test_forward_requires_a_unique_existing_target(forward_tool, scopes):
+    plugin, runtime, rpc = forward_tool
+    streams = [forward_stream(scope=scope, stream_id=f"target-{i}") for i, scope in enumerate(scopes)]
+    rpc.side_effect = [forward_source([{"type": "text", "data": "test"}]), {"success": True, "streams": streams}]
+
+    result = await plugin.tool_forward_messages(["42"], target_group_id="123", stream_id="source")
+
+    assert not result["success"]
+    assert [call.args[2]["capability"] for call in rpc.await_args_list] == ["message.get_by_id", "chat.get_all_streams"]
+    assert not runtime.action_service.mock_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outcome", [{"success": False, "error": "adapter_policy_denied"}, TimeoutError, {"status": "unknown"}],
+    ids=["policy-denied", "timeout", "unknown"],
+)
+async def test_forward_does_not_replay_an_unconfirmed_send(forward_tool, outcome):
+    plugin, runtime, rpc = forward_tool
+    rpc.side_effect = [
+        forward_source([{"type": "text", "data": "test"}]),
+        {"success": True, "streams": [forward_stream()]},
+        outcome,
+    ]
+
+    result = await plugin.tool_forward_messages(["42"], target_group_id="123", stream_id="source")
+
+    assert not result["success"] and "请勿重发" in result["error"]
+    assert [call.args[2]["capability"] for call in rpc.await_args_list] == [
+        "message.get_by_id", "chat.get_all_streams", "send.forward",
+    ]
+    assert not runtime.action_service.mock_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source_session,index", [("other-session", 1), ("source", 0)])
+async def test_forward_rejects_a_foreign_or_unreadable_attachment(forward_tool, source_session, index):
+    plugin, runtime, rpc = forward_tool
+    response = forward_source([
+        {"type": "image", "data": "", "hash": "hash-only"},
+        {"type": "image", "data": "原图", "binary_data_base64": "aW1hZ2U="},
+    ])
+    response["message"]["session_id"] = source_session
+    rpc.return_value = response
+
+    result = await plugin.tool_forward_messages(
+        target_group_id="123", stream_id="source", attach_pic=[{"msg_id": "42", "index": index}],
+    )
+
+    assert not result["success"]
+    rpc.assert_awaited_once()
+    assert rpc.await_args.args[2]["capability"] == "message.get_by_id"
+    assert not runtime.action_service.mock_calls
+
+
+@pytest.mark.asyncio
+async def test_forward_rejects_unauthorized_tool_media_before_sending(forward_tool):
+    plugin, runtime, rpc = forward_tool
+    result = await plugin.tool_forward_messages(
+        ["42"], target_group_id="123", stream_id="source", attach_pic=[{"media_index": "tool_result:call_x:1"}],
+    )
+
+    assert not result["success"] and "media_index" in result["error"]
+    rpc.assert_not_awaited()
+    assert not runtime.action_service.mock_calls
 
 
 def test_cq_escaping_and_literal_text():

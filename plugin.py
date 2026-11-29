@@ -816,10 +816,10 @@ class SnowLumaAdapterPlugin(
         "forward_messages",
         platforms="qq",
         description=(
-            "把一批消息打包成合并转发消息，发送到指定的群或私聊。"
+            "把一批消息打包成合并转发消息，发送到当前连接已有的群聊或私聊。"
             "目标群号或用户 QQ 号可先用 list_chat_streams 查询。"
             "消息 ID 来自聊天记录，将按传入顺序组成转发记录。"
-            "也可用 attach_pic 选择上下文或工具返回的图片，图片追加到消息记录之后，发送者为机器人自己。"
+            "也可用 attach_pic 选择当前聊天消息中的图片，图片追加到消息记录之后，发送者为机器人自己。"
         ),
         parameters=[
             ToolParameterInfo(
@@ -840,7 +840,7 @@ class SnowLumaAdapterPlugin(
                         "msg_id": {"type": "string", "description": "图片所在的 IM 消息 ID；与 media_index 二选一。"},
                         "media_index": {
                             "type": "string",
-                            "description": "上下文媒体索引，如 tool_result:call_x:1；与 msg_id 二选一。",
+                            "description": "保留的工具媒体索引参数，当前不可用；请使用 msg_id。",
                         },
                         "index": {"type": "integer", "minimum": 0, "default": 0, "description": "图片序号，从 0 开始。"},
                     },
@@ -888,10 +888,11 @@ class SnowLumaAdapterPlugin(
             return {"success": False, "error": "message_ids 或 attach_pic 至少提供一项"}
         if len(normalized_message_ids) + len(attach_pic) > 50:
             return {"success": False, "error": "单次转发最多支持 50 个消息或图片节点"}
-        if attach_pic and not stream_id:
-            return {"success": False, "error": "选择上下文图片需要当前聊天流 stream_id"}
+        stream_id = stream_id.strip()
+        if not stream_id:
+            return {"success": False, "error": "转发需要当前源聊天流 stream_id"}
 
-        selected_images: List[Dict[str, Any]] = []
+        selected_images: List[Tuple[str, int]] = []
         for attachment in attach_pic:
             if not isinstance(attachment, dict):
                 return {"success": False, "error": "attach_pic 每项必须是图片引用对象"}
@@ -900,14 +901,22 @@ class SnowLumaAdapterPlugin(
             index = attachment.get("index", 0)
             if bool(msg_id) == bool(media_index):
                 return {"success": False, "error": "图片引用的 msg_id 与 media_index 必须二选一"}
+            if media_index:
+                return {"success": False, "error": "当前无法按 media_index 读取工具结果图片；请提供源聊天中的图片消息 ID（msg_id）"}
             if isinstance(index, bool) or not isinstance(index, int) or index < 0:
                 return {"success": False, "error": "图片 index 必须是非负整数"}
-            selected_images.append({"source_id": msg_id or media_index, "index": index})
+            selected_images.append((msg_id, index))
 
         normalized_target_group_id = str(target_group_id or "").strip()
         normalized_target_user_id = str(target_user_id or "").strip()
         if bool(normalized_target_group_id) == bool(normalized_target_user_id):
             return {"success": False, "error": "target_group_id 与 target_user_id 必须二选一"}
+
+        runtime_bundle = self._require_runtime_bundle()
+        runtime_state = runtime_bundle.runtime_state
+        account_id, scope = runtime_state.account_id, runtime_state.scope
+        if not account_id:
+            return {"success": False, "error": "无法确认当前连接的机器人身份"}
 
         # 逐条取回消息并构造转发节点；查询范围限定在当前聊天流。
         forward_nodes: List[Dict[str, Any]] = []
@@ -922,10 +931,11 @@ class SnowLumaAdapterPlugin(
             user_info = message_info.get("user_info", {}) if isinstance(message_info, Mapping) else {}
             raw_message = message_dict.get("raw_message") if isinstance(message_dict, Mapping) else None
             sender_user_id = str(user_info.get("user_id") or "").strip()
-            if not isinstance(raw_message, list) or not sender_user_id:
+            if not isinstance(raw_message, list) or not raw_message or not sender_user_id:
                 return {"success": False, "error": f"未找到消息 {message_id} 或其缺少发送者信息"}
             forward_nodes.append(
                 {
+                    "message_id": message_id,
                     "user_id": sender_user_id,
                     "user_nickname": str(user_info.get("user_nickname") or "").strip(),
                     "user_cardname": str(user_info.get("user_cardname") or "").strip(),
@@ -933,49 +943,81 @@ class SnowLumaAdapterPlugin(
                 }
             )
 
-        runtime_bundle = self._require_runtime_bundle()
-        # 上下文图片由 Host 在当前聊天流中解析，转发节点使用实际登录的机器人身份。
+        # 仅从源会话的真实消息取图，追加节点使用实际登录的机器人身份。
         if selected_images:
-            bot_id = runtime_bundle.runtime_state.account_id
             login_info = await runtime_bundle.query_service.get_login_info()
-            if not bot_id or not isinstance(login_info, dict) or str(login_info.get("user_id")) != bot_id:
+            if not isinstance(login_info, dict) or str(login_info.get("user_id")) != account_id:
                 return {"success": False, "error": "无法确认当前连接的机器人身份"}
             bot_name = str(login_info.get("nickname") or "").strip()
             if not bot_name:
                 return {"success": False, "error": "当前登录机器人缺少昵称"}
-            for selection in selected_images:
+            for source_id, index in selected_images:
                 image_message = await self.ctx.message.get_by_id(
-                    selection["source_id"],
+                    source_id,
                     stream_id=stream_id,
                     include_binary_data=True,
-                    context_image_index=selection["index"],
                 )
-                image_segments = image_message.get("raw_message") if isinstance(image_message, Mapping) else None
+                error = f"无法读取源聊天中的图片: {source_id} index={index}"
                 if (
-                    not isinstance(image_segments, list)
-                    or len(image_segments) != 1
-                    or image_segments[0].get("type") != "image"
-                    or not image_segments[0].get("binary_data_base64")
+                    not isinstance(image_message, Mapping)
+                    or image_message.get("session_id") != stream_id
+                    or image_message.get("message_id") != source_id
+                    or not isinstance(image_message.get("raw_message"), list)
                 ):
-                    return {"success": False, "error": f"无法读取上下文图片: {selection['source_id']} index={selection['index']}"}
-                forward_nodes.append({"user_id": bot_id, "user_nickname": bot_name, "content": image_segments})
-
-        # 组装 forward 段并复用出站编解码链路：参数键按画像取值，消息段统一编码。
-        outbound_message: Dict[str, Any] = {
-            "message_info": {"group_info": {}, "user_info": {}, "additional_config": {}},
-            "raw_message": [{"type": "forward", "data": forward_nodes}],
-        }
-        route: Dict[str, Any] = {"group_id": normalized_target_group_id, "user_id": normalized_target_user_id}
-        try:
-            actions = runtime_bundle.outbound_codec.build_outbound_actions(outbound_message, route)
-        except Exception as exc:
-            return {"success": False, "error": str(exc)}
+                    return {"success": False, "error": error}
+                images = [
+                    segment for segment in image_message["raw_message"]
+                    if isinstance(segment, Mapping) and segment.get("type") == "image"
+                ]
+                # 缺少数据的图片仍占其原始序号，不能改发后一张。
+                if index >= len(images) or not images[index].get("binary_data_base64"):
+                    return {"success": False, "error": error}
+                forward_nodes.append({"user_id": account_id, "user_nickname": bot_name, "content": [images[index]]})
 
         try:
-            for action_name, params in actions:
-                await runtime_bundle.action_service.call_action(action_name, params)
+            streams = await self.ctx.chat.get_all_streams(platform="qq")
         except Exception as exc:
-            return {"success": False, "error": str(exc)}
+            return {"success": False, "error": f"获取目标聊天流失败: {type(exc).__name__}"}
+        if not isinstance(streams, list):
+            return {"success": False, "error": "获取目标聊天流失败"}
+
+        # Host 的 open_session 会将空 scope 当作通配；转发只用当前连接唯一的已有目标。
+        is_group = bool(normalized_target_group_id)
+        target_field = "group_id" if is_group else "user_id"
+        target_id = normalized_target_group_id or normalized_target_user_id
+        matches = [
+            stream for stream in streams
+            if isinstance(stream, Mapping)
+            and stream.get("platform") == "qq"
+            and stream.get("account_id") == account_id
+            and (stream.get("scope") or "") == (scope or "")
+            and stream.get("is_group_session") is is_group
+            and stream.get(target_field) == target_id
+            and (is_group or not stream.get("group_id"))
+        ]
+        if len(matches) != 1:
+            return {"success": False, "error": "当前 QQ 连接没有唯一匹配的已有目标聊天流"}
+        target_stream_id = matches[0].get("stream_id")
+        if not isinstance(target_stream_id, str) or not target_stream_id.strip():
+            return {"success": False, "error": "目标聊天流缺少有效 ID"}
+        if (runtime_state.account_id, runtime_state.scope) != (account_id, scope):
+            return {"success": False, "error": "当前 QQ 连接已变更，取消本次转发"}
+        if self._event_router is not None and self._event_router.identity_only_lease.active(account_id):
+            return {"success": False, "error": "SL 仅身份查询模式不提供消息发送"}
+
+        # 由 Host 一次发送并记录完整转发；未确认时没有第二条发送路径。
+        try:
+            sent = await self.ctx.send.forward(
+                forward_nodes,
+                target_stream_id,
+                storage_message=True,
+                sync_to_maisaka_history=True,
+            )
+        except Exception as exc:
+            self.ctx.logger.warning(f"合并转发宿主发送调用异常: {type(exc).__name__}")
+            sent = False
+        if sent is not True:
+            return {"success": False, "error": "宿主未确认目标会话的合并转发成功，请勿重发"}
 
         target_text = (
             f"群 {normalized_target_group_id}" if normalized_target_group_id else f"用户 {normalized_target_user_id} 的私聊"
