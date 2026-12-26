@@ -26,10 +26,13 @@ def network_guard(event, args):
 class ResultGate:
     @pytest.fixture(autouse=True)
     def local_onebot_fixture(self, request):
-        # Only the upstream synthetic WebSocket test's allocated loopback port.
+        # Only the current synthetic WebSocket test's allocated loopback port.
         # Keep external sockets and all other loopback services inaccessible.
         endpoint = None
-        if request.node.name == 'test_real_websocket_handshake_receive_send_and_disconnect':
+        if request.node.name in {
+            'test_real_websocket_handshake_receive_send_and_disconnect',
+            'test_discovered_action_apis_follow_websocket_reconnect',
+        }:
             endpoint = ('127.0.0.1', request.getfixturevalue('unused_tcp_port'))
             LOCAL_TEST_ENDPOINTS.add(endpoint)
         try:
