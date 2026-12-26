@@ -1,8 +1,8 @@
 # MaiBot OneBot 适配器（SnowLuma / NapCat）
 
-维护分支 `neko/main` 的 CI 在两组环境运行适配器测试和源码包隔离导入：生产组合固定为
+维护分支 `neko/main` 的 CI 在两组环境运行适配器测试和源码包隔离导入：Linux 门禁组合固定为
 Ubuntu 24.04 / CPython 3.14.4 / SDK 2.23.0，Windows 最低测试组合为 Python 3.12 / SDK 2.20.0。
-维护修订沿用上游 manifest 版本（当前 `1.3.3`），以 `neko/main` 提交 SHA 及源码摘要区分；见 [CHANGELOG.md](CHANGELOG.md)。
+维护修订沿用上游 manifest 版本（当前 `1.3.5`），以 `neko/main` 提交 SHA 及源码摘要区分；见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## Neko 1.3.1 集成候选记录（2026-11-10，当时未部署）
 
@@ -79,7 +79,7 @@ QQ／账号／scope／私聊对端会话，再按该 session 和 message_id 查�
 ci-gate/publish-gate全部通过后才允许标准热更。运行 `python scripts/check.py` 和
 `python scripts/package.py`，不自动发布官方包或部署。保原1.1.13版本，以Git SHA和文件摘要区分修订。
 
-需要 MaiBot >= 1.4.4，并包含插件配置「先迁移、后重建」的主程序修复。未包含该修复的 1.4.4 仍会在升级旧配置时丢字段，不能仅凭版本号判断。
+支持 MaiBot 1.4.4 至 1.5.99，宿主需包含插件配置「先迁移、后重建」的主程序修复。未包含该修复的 1.4.4 仍会在升级旧配置时丢字段，不能仅凭版本号判断。
 
 连接 SnowLuma / NapCat 及其他 OneBot v11 实现的 MaiBot 适配器插件。
 
@@ -122,6 +122,10 @@ ci-gate/publish-gate全部通过后才允许标准热更。运行 `python script
 身份查询模式中的指纹采集不受 SL 的发送者黑名单、正则黑白名单、机器人过滤或自身消息过滤限制，也不会经过 Host 的 SL 聊天名单校验；官方适配器仍只查询其已绑定的群。采集到的消息仅用于身份匹配，不投递给 MaiBot。租约结束后，新消息重新遵守 SL 原有过滤规则；即使租约在解析过程中到期，已绕过名单的那条消息也不会补投给 MaiBot。
 
 ## 群消息发送确认
+
+SnowLuma 群聊发送返回 `result=241` 时，适配器最多用 12 秒查询群历史，无需开启自身消息上报。
+仅对文本、回复、@ 和 QQ 表情组成的消息核对账号、群号、时间和完整内容，再用 `get_msg` 核实消息 ID 和群序号。
+同群 30 秒内重复发送相同内容、匹配不唯一或查询失败时，保留错误，不自动重发。
 
 连接 SnowLuma 时，群消息及合并转发在动作返回后还会查询对应消息，
 只有消息 ID、目标群和正数群消息序号均匹配，才向 MaiBot 报告发送成功。
@@ -171,6 +175,16 @@ data = await self.ctx.api.call(
 
 `await self.ctx.api.list()` 可查看已注册的两组名称。前缀不会切换客户端类型；
 实际能力仍取决于当前连接的客户端，两个前缀下的 QZone API 均仅支持 SnowLuma。
+
+### 动作发现
+
+`client.client_type = "auto"` 时，登录后会查询 `get_supported_actions`。支持发现的客户端应返回
+`{"status":"ok","retcode":0,"data":{"actions":["get_custom_data"]},"echo":"请求的 echo"}`，
+其中 `actions` 是当前连接完整的动作名单。客户端未提供动作发现时，通用调用按当前画像运行。
+
+`ctx.api.list()` 会列出这条连接注册的 `adapter.onebot.raw.<动作名>`。调用时通过 `params` 传递协议端需要的参数，
+例如 `await self.ctx.api.call("adapter.onebot.raw.get_custom_data", params={"key": "value"})`。
+已有的 `adapter.onebot.action.call` 和 `call_data` 也可以调用名单里的动作。断线后动态 API 下线，重连后重新注册。
 
 ## 能力差异参考
 
